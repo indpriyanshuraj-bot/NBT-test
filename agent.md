@@ -210,16 +210,31 @@ A world/database crate depends on this one, never the reverse. Subchunk decoding
 palette indices, XZY order) belongs to that separate crate — it is not NBT, and it must not
 share an index-order helper with `.mcstructure`, which runs ZYX.
 
-**Implemented.** `crates/nbt-core`: zero-copy little-endian and big-endian parsing, an owned
-tree, a writer whose output is byte-identical to the input, and a typed `.mcstructure` layer
-(v1 and v2). `crates/nbt-cli`: `info`, `dump`, `verify`, `bench`. 25 integration tests and a
-doctest, including a truncation sweep over every prefix and a zero-allocation assertion on
-the borrowed path.
+**Implemented.** `crates/nbt-core`: zero-copy little-endian and big-endian parsing, the
+network varint dialect, an arena tree with a single-pass parser, a plain owned tree, a writer
+whose output is byte-identical to the input, and a typed `.mcstructure` layer (v1 and v2).
+`crates/nbt-cli`: `info`, `dump`, `verify`, `bench`. 48 tests, including a truncation sweep
+over every prefix and a zero-allocation assertion on the borrowed path.
 
-**Not yet.** Varint network dialect, zlib for v2 structures, arena layout for the owned tree,
-C ABI, WASM, JNI. Measured gap worth closing first: parsing the 84 KB fixture costs 30 µs,
-building the owned tree from it costs 418 µs — the tree is 14× the parse, and it is all
-allocator traffic.
+Measured on the 84 KB `illager_supplypost` fixture, release build, 13,268 nodes:
+
+| operation | time | note |
+|---|---|---|
+| read one key | 23 ns | no allocation |
+| skip root | 31 us | 2.6 GiB/s, proves extent without building |
+| parse to arena | 92 us | single pass, 845 MiB/s |
+| write back | 79 us | 1.0 GiB/s, byte-identical |
+| arena, recursive build | 325 us | O(n x depth): extents rediscovered per level |
+| plain owned tree | 487 us | one allocation per node |
+
+The two lessons worth keeping: a recursive walk of a borrowed view is O(n x depth) because
+each compound's extent is found by scanning its subtree, and the fix is to build in one pass
+with an explicit stack rather than to micro-optimise the scan. Also, 16 bytes per node is the
+floor for a general tree; the fixture's 9,728 block indices cost 4 bytes each in the file and
+16 each in the arena, which is why `heap_bytes` is ~3.5x the input.
+
+**Not yet.** zlib for v2 structures, a warm single-pass rebuild (`Tree::parse` allocates its
+buffers), compact typed leaves for int lists, C ABI, WASM, JNI. LevelDB stays out.
 
 **Building in this environment.** The image ships no Rust toolchain and no C compiler.
 `rustc`/`cargo` come from the `esp-rs/rust-build` release tarball (1.100.0-nightly), and
