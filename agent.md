@@ -49,8 +49,12 @@ mutation($input: CreateCommitOnBranchInput!) {
 ```
 
 `fileChanges.additions[].contents` is base64 of the full file content; pass
-`expectedHeadOid` once the branch exists so a concurrent push fails loudly instead of being
-overwritten.
+`expectedHeadOid` so a concurrent push fails loudly instead of being overwritten.
+
+Known exception: the very first commit of an empty repository cannot be made this way — the
+mutation requires an existing ref. That one bootstrap commit goes through the REST contents
+API and is therefore unsigned; every commit after it is signed. If signing the root commit
+ever matters, create the repo with a README first.
 
 ### 2.2 Every commit is signed off (`git commit -s` semantics)
 
