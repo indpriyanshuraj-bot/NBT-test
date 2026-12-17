@@ -5,14 +5,17 @@
 //!
 //! * [`borrowed`] — a parser that hands back views into your buffer and never
 //!   allocates. `Compound` and `List` are byte ranges; iteration re-walks them.
+//! * [`arena`] — the fast owned tree: nodes in one vector, preorder, with
+//!   subtree sizes so a child walk is sequential memory.
 //! * [`owned`] — a plain tree, for when you need to keep or mutate the data.
 //! * [`write`] — encodes an owned tree back to bytes.
 //! * [`mcstructure`] — the structure file format, typed.
 //!
 //! # Encoding is a type parameter
 //!
-//! [`encoding::Le`] is Bedrock's on-disk encoding, [`encoding::Be`] is Java's.
-//! Both are monomorphised, so there is no per-field branch on endianness.
+//! [`encoding::Le`] is Bedrock's on-disk encoding, [`encoding::Be`] is Java's,
+//! [`encoding::LeVarint`] is Bedrock's network dialect. All three are
+//! monomorphised, so there is no per-field branch on endianness.
 //!
 //! ```
 //! use nbt_core::{encoding::Le, borrowed::parse};
@@ -31,6 +34,7 @@
 #![forbid(unsafe_code)]
 #![deny(missing_debug_implementations)]
 
+pub mod arena;
 pub mod borrowed;
 pub mod encoding;
 pub mod error;
@@ -43,7 +47,7 @@ pub mod write;
 pub use borrowed::{
 	parse, parse_with, Compound, IntArray, List, LongArray, Named, Reader, Value,
 };
-pub use encoding::{Be, Encoding, Le};
+pub use encoding::{Be, Encoding, Le, LeVarint, Source};
 pub use error::{Error, Result};
 pub use limits::Limits;
 pub use mcstructure::Structure;

@@ -6,9 +6,9 @@
 //!
 //! The trade is explicit: `Compound::get` is a linear scan, and `List::get(i)`
 //! is O(i). Building an index or an owned tree is the caller's decision, made
-//! by calling [`crate::owned`].
+//! by calling [`crate::arena`] or [`crate::owned`].
 
-use crate::encoding::Encoding;
+use crate::encoding::{Encoding, Source};
 use crate::error::{Error, Result};
 use crate::limits::Limits;
 use crate::tag::Tag;
@@ -27,6 +27,27 @@ pub struct Reader<'a, E: Encoding> {
 	_e: PhantomData<E>,
 }
 
+impl<'a, E: Encoding> Source for Reader<'a, E> {
+	#[inline]
+	fn fixed<const N: usize>(&mut self) -> Result<[u8; N]> {
+		let slice = self.take(N)?;
+		let mut out = [0u8; N];
+		// Lengths are equal by construction: take returned exactly N bytes.
+		out.copy_from_slice(slice);
+		Ok(out)
+	}
+
+	#[inline]
+	fn byte(&mut self) -> Result<u8> {
+		Ok(Source::fixed::<1>(self)?[0])
+	}
+
+	#[inline]
+	fn offset(&self) -> usize {
+		self.pos
+	}
+}
+
 impl<'a, E: Encoding> Reader<'a, E> {
 	/// Checked limits, the default for untrusted input.
 	pub fn new(buf: &'a [u8]) -> Reader<'a, E> {
@@ -40,6 +61,11 @@ impl<'a, E: Encoding> Reader<'a, E> {
 
 	pub fn with_limits(buf: &'a [u8], limits: Limits) -> Reader<'a, E> {
 		Reader { buf, pos: 0, depth: 0, limits: limits.clamped_to(buf.len()), _e: PhantomData }
+	}
+
+	/// A reader over an already-validated payload range.
+	pub(crate) fn over(data: &'a [u8]) -> Reader<'a, E> {
+		Reader::with_limits(data, Limits::CHECKED)
 	}
 
 	/// Byte offset of the cursor.
@@ -58,10 +84,15 @@ impl<'a, E: Encoding> Reader<'a, E> {
 		self.limits
 	}
 
+	#[inline]
+	pub fn encoding() -> &'static str {
+		E::NAME
+	}
+
 	// ---- primitives -------------------------------------------------------
 
 	#[inline]
-	fn take(&mut self, n: usize) -> Result<&'a [u8]> {
+	pub(crate) fn take(&mut self, n: usize) -> Result<&'a [u8]> {
 		let end = match self.pos.checked_add(n) {
 			Some(end) => end,
 			None => {
@@ -84,32 +115,18 @@ impl<'a, E: Encoding> Reader<'a, E> {
 		Ok(slice)
 	}
 
-	/// Fixed-size read. The only bounds check is the one in `take`.
 	#[inline]
-	fn fixed<const N: usize>(&mut self) -> Result<[u8; N]> {
-		let slice = self.take(N)?;
-		let mut out = [0u8; N];
-		// Lengths are equal by construction (take returned exactly N bytes).
-		out.copy_from_slice(slice);
-		Ok(out)
-	}
-
-	#[inline]
-	fn byte(&mut self) -> Result<u8> {
-		Ok(self.fixed::<1>()?[0])
-	}
-
-	#[inline]
-	fn string(&mut self) -> Result<&'a [u8]> {
-		let len = E::u16(self.fixed::<2>()?) as usize;
-		if len as u32 > self.limits.max_string {
+	pub(crate) fn string(&mut self) -> Result<&'a [u8]> {
+		let len = E::read_str_len(self)?;
+		if len > self.limits.max_string as u64 {
 			return Err(Error::LimitExceeded {
 				what: "string length",
 				limit: self.limits.max_string,
-				found: len as u32,
+				found: len.min(u32::MAX as u64) as u32,
 				offset: self.pos,
 			});
 		}
+		let len = len as usize;
 		let bytes = self.take(len)?;
 		if self.limits.require_utf8 && std::str::from_utf8(bytes).is_err() {
 			return Err(Error::InvalidUtf8 { offset: self.pos - len });
@@ -117,11 +134,11 @@ impl<'a, E: Encoding> Reader<'a, E> {
 		Ok(bytes)
 	}
 
-	/// Reads a 32-bit count, rejecting negatives and anything above `limit`.
+	/// Reads a count, rejecting negatives and anything above `limit`.
 	#[inline]
-	fn count(&mut self, what: &'static str, limit: u32) -> Result<u32> {
+	pub(crate) fn count(&mut self, what: &'static str, limit: u32) -> Result<u32> {
 		let offset = self.pos;
-		let raw = E::i32(self.fixed::<4>()?);
+		let raw = E::read_count(self)?;
 		if raw < 0 {
 			return Err(Error::NegativeLength { what, value: raw, offset });
 		}
@@ -162,7 +179,7 @@ impl<'a, E: Encoding> Reader<'a, E> {
 	/// compound; anything else is rejected.
 	pub fn read_root(&mut self) -> Result<Named<'a, E>> {
 		let offset = self.pos;
-		let id = self.byte()?;
+		let id = Source::byte(self)?;
 		let tag = Tag::from_u8(id, offset)?;
 		if !matches!(tag, Tag::Compound | Tag::List) {
 			return Err(Error::BadRoot { found: tag, offset });
@@ -176,7 +193,7 @@ impl<'a, E: Encoding> Reader<'a, E> {
 	/// Walks the root tag without building any value.
 	pub fn skip_root(&mut self) -> Result<usize> {
 		let offset = self.pos;
-		let id = self.byte()?;
+		let id = Source::byte(self)?;
 		let tag = Tag::from_u8(id, offset)?;
 		self.string()?;
 		self.skip_value(tag)?;
@@ -186,12 +203,12 @@ impl<'a, E: Encoding> Reader<'a, E> {
 	fn value(&mut self, tag: Tag) -> Result<Value<'a, E>> {
 		match tag {
 			Tag::End => Err(Error::InvalidTag { id: 0, offset: self.pos }),
-			Tag::Byte => Ok(Value::Byte(self.fixed::<1>()?[0] as i8)),
-			Tag::Short => Ok(Value::Short(E::i16(self.fixed::<2>()?))),
-			Tag::Int => Ok(Value::Int(E::i32(self.fixed::<4>()?))),
-			Tag::Long => Ok(Value::Long(E::i64(self.fixed::<8>()?))),
-			Tag::Float => Ok(Value::Float(E::f32(self.fixed::<4>()?))),
-			Tag::Double => Ok(Value::Double(E::f64(self.fixed::<8>()?))),
+			Tag::Byte => Ok(Value::Byte(Source::byte(self)? as i8)),
+			Tag::Short => Ok(Value::Short(E::read_i16(self)?)),
+			Tag::Int => Ok(Value::Int(E::read_i32(self)?)),
+			Tag::Long => Ok(Value::Long(E::read_i64(self)?)),
+			Tag::Float => Ok(Value::Float(E::read_f32(self)?)),
+			Tag::Double => Ok(Value::Double(E::read_f64(self)?)),
 			Tag::ByteArray => {
 				let n = self.count("byte array length", self.limits.max_string)? as usize;
 				Ok(Value::ByteArray(self.take(n)?))
@@ -206,12 +223,12 @@ impl<'a, E: Encoding> Reader<'a, E> {
 				Ok(Value::Compound(Compound { data, _e: PhantomData }))
 			}
 			Tag::IntArray => {
-				let n = self.count_bytes("int array length", self.limits.max_array, 4)?;
-				Ok(Value::IntArray(IntArray { data: self.take(n)?, _e: PhantomData }))
+				let (count, data) = self.array_body("int array length", self.limits.max_array, E::INT_WIDTH, false)?;
+				Ok(Value::IntArray(IntArray { data, count, _e: PhantomData }))
 			}
 			Tag::LongArray => {
-				let n = self.count_bytes("long array length", self.limits.max_array, 8)?;
-				Ok(Value::LongArray(LongArray { data: self.take(n)?, _e: PhantomData }))
+				let (count, data) = self.array_body("long array length", self.limits.max_array, E::LONG_WIDTH, true)?;
+				Ok(Value::LongArray(LongArray { data, count, _e: PhantomData }))
 			}
 		}
 	}
@@ -219,10 +236,30 @@ impl<'a, E: Encoding> Reader<'a, E> {
 	fn skip_value(&mut self, tag: Tag) -> Result<()> {
 		match tag {
 			Tag::End => Err(Error::InvalidTag { id: 0, offset: self.pos }),
-			Tag::Byte => self.take(1).map(drop),
-			Tag::Short => self.take(2).map(drop),
-			Tag::Int | Tag::Float => self.take(4).map(drop),
-			Tag::Long | Tag::Double => self.take(8).map(drop),
+			Tag::Byte => {
+				Source::byte(self)?;
+				Ok(())
+			}
+			Tag::Short => {
+				E::read_i16(self)?;
+				Ok(())
+			}
+			Tag::Int => {
+				E::read_i32(self)?;
+				Ok(())
+			}
+			Tag::Long => {
+				E::read_i64(self)?;
+				Ok(())
+			}
+			Tag::Float => {
+				E::read_f32(self)?;
+				Ok(())
+			}
+			Tag::Double => {
+				E::read_f64(self)?;
+				Ok(())
+			}
 			Tag::ByteArray => {
 				let n = self.count("byte array length", self.limits.max_string)? as usize;
 				self.take(n).map(drop)
@@ -230,21 +267,47 @@ impl<'a, E: Encoding> Reader<'a, E> {
 			Tag::String => self.string().map(drop),
 			Tag::List => self.list_body().map(drop),
 			Tag::Compound => self.compound_body().map(drop),
-			Tag::IntArray => {
-				let n = self.count_bytes("int array length", self.limits.max_array, 4)?;
-				self.take(n).map(drop)
-			}
-			Tag::LongArray => {
-				let n = self.count_bytes("long array length", self.limits.max_array, 8)?;
-				self.take(n).map(drop)
+			Tag::IntArray => self
+				.array_body("int array length", self.limits.max_array, E::INT_WIDTH, false)
+				.map(drop),
+			Tag::LongArray => self
+				.array_body("long array length", self.limits.max_array, E::LONG_WIDTH, true)
+				.map(drop),
+		}
+	}
+
+	/// Array payload. When the element width is known at compile time the whole
+	/// array is one slice; for varint elements it has to be walked, because the
+	/// width depends on the bits.
+	pub(crate) fn array_body(
+		&mut self,
+		what: &'static str,
+		limit: u32,
+		width: usize,
+		long: bool,
+	) -> Result<(u32, &'a [u8])> {
+		if width != 0 {
+			let bytes = self.count_bytes(what, limit, width)?;
+			let count = (bytes / width) as u32;
+			let data = self.take(bytes)?;
+			return Ok((count, data));
+		}
+		let count = self.count(what, limit)?;
+		let start = self.pos;
+		for _ in 0..count {
+			if long {
+				E::read_i64(self)?;
+			} else {
+				E::read_i32(self)?;
 			}
 		}
+		Ok((count, &self.buf[start..self.pos]))
 	}
 
 	/// Returns `(element type, count, payload bytes)`.
 	fn list_body(&mut self) -> Result<(Tag, u32, &'a [u8])> {
 		let offset = self.pos;
-		let elem_id = self.byte()?;
+		let elem_id = Source::byte(self)?;
 		let elem = Tag::from_u8(elem_id, offset)?;
 		let count = self.count("list length", self.limits.max_list)?;
 		if elem == Tag::End {
@@ -269,7 +332,7 @@ impl<'a, E: Encoding> Reader<'a, E> {
 		let mut entries: u32 = 0;
 		loop {
 			let offset = self.pos;
-			let id = self.byte()?;
+			let id = Source::byte(self)?;
 			if id == 0 {
 				break;
 			}
@@ -373,14 +436,8 @@ impl<'a, E: Encoding> Value<'a, E> {
 
 	pub fn as_str(&self) -> Result<&'a str> {
 		match self {
-			Value::String(s) => {
-				std::str::from_utf8(s).map_err(|_| Error::InvalidUtf8 { offset: 0 })
-			}
-			other => Err(Error::WrongType {
-				key: "value",
-				expected: "string",
-				found: other.tag(),
-			}),
+			Value::String(s) => std::str::from_utf8(s).map_err(|_| Error::InvalidUtf8 { offset: 0 }),
+			other => Err(Error::WrongType { key: "value", expected: "string", found: other.tag() }),
 		}
 	}
 
@@ -430,7 +487,7 @@ impl<'a, E: Encoding> Compound<'a, E> {
 	}
 
 	/// Linear lookup. Small compounds are the common case; a compound with tens
-	/// of thousands of keys wants an index, which is the owned tree's job.
+	/// of thousands of keys wants an index, which is the arena's job.
 	pub fn get(&self, key: &str) -> Option<Value<'a, E>> {
 		self.get_bytes(key.as_bytes())
 	}
@@ -439,7 +496,7 @@ impl<'a, E: Encoding> Compound<'a, E> {
 		let mut r = Reader::over(self.data);
 		loop {
 			let offset = r.pos;
-			let id = r.byte().ok()?;
+			let id = Source::byte(&mut r).ok()?;
 			if id == 0 {
 				return None;
 			}
@@ -469,11 +526,7 @@ impl<'a, E: Encoding> Compound<'a, E> {
 
 	pub fn require_compound(&self, key: &'static str) -> Result<Compound<'a, E>> {
 		let v = self.require(key)?;
-		v.as_compound().ok_or(Error::WrongType {
-			key,
-			expected: "compound",
-			found: v.tag(),
-		})
+		v.as_compound().ok_or(Error::WrongType { key, expected: "compound", found: v.tag() })
 	}
 
 	pub fn require_list(&self, key: &'static str) -> Result<List<'a, E>> {
@@ -489,9 +542,7 @@ impl<'a, E: Encoding> Compound<'a, E> {
 	pub fn require_str(&self, key: &'static str) -> Result<&'a str> {
 		let v = self.require(key)?;
 		match v {
-			Value::String(s) => {
-				std::str::from_utf8(s).map_err(|_| Error::InvalidUtf8 { offset: 0 })
-			}
+			Value::String(s) => std::str::from_utf8(s).map_err(|_| Error::InvalidUtf8 { offset: 0 }),
 			other => Err(Error::WrongType { key, expected: "string", found: other.tag() }),
 		}
 	}
@@ -512,7 +563,7 @@ impl<'a, E: Encoding> Iterator for Iter<'a, E> {
 		}
 		let r = self.r.as_mut()?;
 		let offset = r.pos;
-		let id = match r.byte() {
+		let id = match Source::byte(r) {
 			Ok(id) => id,
 			Err(_) => {
 				self.done = true;
@@ -620,22 +671,25 @@ impl<'a, E: Encoding> Iterator for ListIter<'a, E> {
 
 impl<'a, E: Encoding> ExactSizeIterator for ListIter<'a, E> {}
 
-/// An int array, held as raw bytes so nothing is copied or realigned.
+/// An int array. Fixed-width encodings keep the raw bytes and index straight
+/// into them; varint encodings walk from the start, because element width
+/// depends on the value.
 #[derive(Clone, Copy, Debug)]
 pub struct IntArray<'a, E: Encoding> {
 	data: &'a [u8],
+	count: u32,
 	_e: PhantomData<E>,
 }
 
 impl<'a, E: Encoding> IntArray<'a, E> {
 	#[inline]
 	pub fn len(&self) -> usize {
-		self.data.len() / 4
+		self.count as usize
 	}
 
 	#[inline]
 	pub fn is_empty(&self) -> bool {
-		self.data.is_empty()
+		self.count == 0
 	}
 
 	pub fn as_bytes(&self) -> &'a [u8] {
@@ -644,45 +698,73 @@ impl<'a, E: Encoding> IntArray<'a, E> {
 
 	#[inline]
 	pub fn get(&self, index: usize) -> Option<i32> {
-		let start = index.checked_mul(4)?;
-		let end = start + 4;
-		if end > self.data.len() {
+		if index >= self.count as usize {
 			return None;
 		}
-		let mut b = [0u8; 4];
-		b.copy_from_slice(&self.data[start..end]);
-		Some(E::i32(b))
+		if E::INT_WIDTH != 0 {
+			let start = index * E::INT_WIDTH;
+			let mut r = Reader::<'_, E>::over(&self.data[start..]);
+			return E::read_i32(&mut r).ok();
+		}
+		let mut r = Reader::<'_, E>::over(self.data);
+		for _ in 0..index {
+			E::read_i32(&mut r).ok()?;
+		}
+		E::read_i32(&mut r).ok()
 	}
 
-	pub fn iter(&self) -> impl Iterator<Item = i32> + 'a
-	where
-		E: 'a,
-	{
-		let (data, _) = (self.data, PhantomData::<E>);
-		(0..self.len()).map(move |i| {
-			let mut b = [0u8; 4];
-			b.copy_from_slice(&data[i * 4..i * 4 + 4]);
-			E::i32(b)
-		})
+	pub fn iter(&self) -> IntIter<'a, E> {
+		IntIter { r: Reader::over(self.data), left: self.count }
+	}
+
+	pub fn to_vec(&self) -> Vec<i32> {
+		self.iter().collect()
 	}
 }
 
-/// A long array, held as raw bytes.
+#[derive(Debug)]
+pub struct IntIter<'a, E: Encoding> {
+	r: Reader<'a, E>,
+	left: u32,
+}
+
+impl<'a, E: Encoding> Iterator for IntIter<'a, E> {
+	type Item = i32;
+
+	fn next(&mut self) -> Option<i32> {
+		if self.left == 0 {
+			return None;
+		}
+		let v = E::read_i32(&mut self.r).ok()?;
+		self.left -= 1;
+		Some(v)
+	}
+
+	fn size_hint(&self) -> (usize, Option<usize>) {
+		let n = self.left as usize;
+		(n, Some(n))
+	}
+}
+
+impl<'a, E: Encoding> ExactSizeIterator for IntIter<'a, E> {}
+
+/// A long array.
 #[derive(Clone, Copy, Debug)]
 pub struct LongArray<'a, E: Encoding> {
 	data: &'a [u8],
+	count: u32,
 	_e: PhantomData<E>,
 }
 
 impl<'a, E: Encoding> LongArray<'a, E> {
 	#[inline]
 	pub fn len(&self) -> usize {
-		self.data.len() / 8
+		self.count as usize
 	}
 
 	#[inline]
 	pub fn is_empty(&self) -> bool {
-		self.data.is_empty()
+		self.count == 0
 	}
 
 	pub fn as_bytes(&self) -> &'a [u8] {
@@ -691,37 +773,55 @@ impl<'a, E: Encoding> LongArray<'a, E> {
 
 	#[inline]
 	pub fn get(&self, index: usize) -> Option<i64> {
-		let start = index.checked_mul(8)?;
-		let end = start + 8;
-		if end > self.data.len() {
+		if index >= self.count as usize {
 			return None;
 		}
-		let mut b = [0u8; 8];
-		b.copy_from_slice(&self.data[start..end]);
-		Some(E::i64(b))
+		if E::LONG_WIDTH != 0 {
+			let start = index * E::LONG_WIDTH;
+			let mut r = Reader::<'_, E>::over(&self.data[start..]);
+			return E::read_i64(&mut r).ok();
+		}
+		let mut r = Reader::<'_, E>::over(self.data);
+		for _ in 0..index {
+			E::read_i64(&mut r).ok()?;
+		}
+		E::read_i64(&mut r).ok()
 	}
 
-	pub fn iter(&self) -> impl Iterator<Item = i64> + 'a
-	where
-		E: 'a,
-	{
-		let (data, _) = (self.data, PhantomData::<E>);
-		(0..self.len()).map(move |i| {
-			let mut b = [0u8; 8];
-			b.copy_from_slice(&data[i * 8..i * 8 + 8]);
-			E::i64(b)
-		})
+	pub fn iter(&self) -> LongIter<'a, E> {
+		LongIter { r: Reader::over(self.data), left: self.count }
+	}
+
+	pub fn to_vec(&self) -> Vec<i64> {
+		self.iter().collect()
 	}
 }
 
-impl<'a, E: Encoding> Reader<'a, E> {
-	/// A reader over an already-validated payload range. Re-entry uses
-	/// `CHECKED` limits: a view parsed with `TRUSTED` does not get to disable
-	/// limits for a later caller.
-	fn over(data: &'a [u8]) -> Reader<'a, E> {
-		Reader::with_limits(data, Limits::CHECKED)
+#[derive(Debug)]
+pub struct LongIter<'a, E: Encoding> {
+	r: Reader<'a, E>,
+	left: u32,
+}
+
+impl<'a, E: Encoding> Iterator for LongIter<'a, E> {
+	type Item = i64;
+
+	fn next(&mut self) -> Option<i64> {
+		if self.left == 0 {
+			return None;
+		}
+		let v = E::read_i64(&mut self.r).ok()?;
+		self.left -= 1;
+		Some(v)
+	}
+
+	fn size_hint(&self) -> (usize, Option<usize>) {
+		let n = self.left as usize;
+		(n, Some(n))
 	}
 }
+
+impl<'a, E: Encoding> ExactSizeIterator for LongIter<'a, E> {}
 
 /// Parse a root tag with checked limits, requiring that the root consumes the
 /// whole input.

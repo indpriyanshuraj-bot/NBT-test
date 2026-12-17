@@ -3,6 +3,7 @@
 //! Exists to make the library testable by hand against real game files, and to
 //! keep the benchmark honest: it measures the same code path a user gets.
 
+use nbt_core::arena::Tree;
 use nbt_core::borrowed::{parse, Reader, Value};
 use nbt_core::encoding::Le;
 use nbt_core::mcstructure::{Layout, Structure};
@@ -246,15 +247,52 @@ fn bench(bytes: &[u8], path: &str, iters: usize) -> ExitCode {
 	}
 	report("parse root (checked)", start.elapsed(), iters, mib);
 
-	// 3. Owned tree: the cost of actually keeping the data.
 	let named = parse::<Le>(bytes).unwrap();
+
+	// 3. Full borrowed walk: visits every value through the iterators without
+	//    building anything. Isolates reader cost from builder cost.
+	let mut visited = 0usize;
+	let start = Instant::now();
+	for _ in 0..iters {
+		let mut n = 0usize;
+		walk(&named.value, &mut n);
+		visited = n;
+	}
+	report("walk all values", start.elapsed(), iters, mib);
+
+	// 4. Arena tree: three allocations instead of one per node.
+	let start = Instant::now();
+	for _ in 0..iters {
+		std::hint::black_box(Tree::from_value(&named.value));
+	}
+	report("to arena tree", start.elapsed(), iters, mib);
+
+	// 5. Straight into the arena, one linear pass. The fastest way to own the
+	//    data: no intermediate values, no repeated extent scans.
+	let start = Instant::now();
+	for _ in 0..iters {
+		std::hint::black_box(Tree::parse::<Le>(bytes).unwrap().consumed);
+	}
+	report("parse to arena", start.elapsed(), iters, mib);
+
+	// 6. Arena tree into a warm buffer: the steady state for a server that
+	//    parses file after file.
+	let mut warm = Tree::from_value(&named.value);
+	let start = Instant::now();
+	for _ in 0..iters {
+		warm.rebuild_from_value(&named.value);
+		std::hint::black_box(warm.node_count());
+	}
+	report("rebuild arena (warm)", start.elapsed(), iters, mib);
+
+	// 7. Plain owned tree: the cost of the naive representation.
 	let start = Instant::now();
 	for _ in 0..iters {
 		std::hint::black_box(Owned::from_value(&named.value));
 	}
 	report("to owned tree", start.elapsed(), iters, mib);
 
-	// 4. Write back.
+	// 8. Write back.
 	let owned = Owned::from_value(&named.value);
 	let start = Instant::now();
 	for _ in 0..iters {
@@ -262,7 +300,7 @@ fn bench(bytes: &[u8], path: &str, iters: usize) -> ExitCode {
 	}
 	report("write", start.elapsed(), iters, mib);
 
-	// 5. Targeted query: the thing real tools do.
+	// 9. Targeted query: the thing real tools do.
 	let root = named.as_compound().unwrap();
 	let start = Instant::now();
 	for _ in 0..iters {
@@ -270,8 +308,28 @@ fn bench(bytes: &[u8], path: &str, iters: usize) -> ExitCode {
 	}
 	report("get(\"size\")", start.elapsed(), iters, mib);
 
+	let tree = Tree::from_value(&named.value);
+	println!("arena      {} nodes, {} bytes heap", tree.node_count(), tree.heap_bytes());
+	println!("walked     {visited} values");
 	println!("file       {path}");
 	ExitCode::SUCCESS
+}
+
+fn walk(v: &Value<'_, Le>, n: &mut usize) {
+	*n += 1;
+	match v {
+		Value::Compound(c) => {
+			for (_, item) in c.iter() {
+				walk(&item, n);
+			}
+		}
+		Value::List(l) => {
+			for item in l.iter() {
+				walk(&item, n);
+			}
+		}
+		_ => {}
+	}
 }
 
 fn report(label: &str, elapsed: std::time::Duration, iters: usize, mib: f64) {

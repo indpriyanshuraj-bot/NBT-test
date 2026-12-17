@@ -1,26 +1,43 @@
-//! The writer. Encodes an owned tree into a byte stream in the requested
+//! The writer. Encodes an owned document into a byte stream in the requested
 //! encoding.
 //!
-//! Writes go into a caller-supplied buffer: no intermediate `Vec`, no sizing
-//! pass. Capacity is reserved up front from the tree's node count so the common
-//! case does not reallocate.
+//! Two entry points, one per owned representation: [`to_bytes`] for the plain
+//! [`Owned`] tree and [`tree_to_bytes`] for the [`crate::arena::Tree`]. Both
+//! produce byte-identical output for the same document, which is what the
+//! round-trip tests assert.
 
+use crate::arena::{NodeRef, Tree};
 use crate::encoding::Encoding;
 use crate::error::{Error, Result};
 use crate::owned::Owned;
 use crate::tag::Tag;
 
-/// Encodes a root tag: `[type][name][payload]`.
+/// Encodes an [`Owned`] root tag: `[type][name][payload]`.
 pub fn to_bytes<E: Encoding>(name: &[u8], value: &Owned) -> Result<Vec<u8>> {
 	let mut out = Vec::with_capacity(estimate(value));
 	write_root::<E>(&mut out, name, value)?;
 	Ok(out)
 }
 
-/// Appends a root tag to `out`.
+/// Encodes an arena [`Tree`] root tag.
+pub fn tree_to_bytes<E: Encoding>(name: &[u8], tree: &Tree) -> Result<Vec<u8>> {
+	let root = match tree.root() {
+		Some(r) => r,
+		None => return Err(Error::MissingKey { key: "root" }),
+	};
+	let mut out = Vec::with_capacity(tree.heap_bytes() / 2);
+	out.push(root.tag() as u8);
+	E::write_str_len(&mut out, name.len() as u64)?;
+	out.extend_from_slice(name);
+	root.emit::<E>(&mut out, 0)?;
+	Ok(out)
+}
+
+/// Appends an [`Owned`] root tag to `out`.
 pub fn write_root<E: Encoding>(out: &mut Vec<u8>, name: &[u8], value: &Owned) -> Result<()> {
 	out.push(value.tag() as u8);
-	put_string::<E>(out, name)?;
+	E::write_str_len(out, name.len() as u64)?;
+	out.extend_from_slice(name);
 	write_value::<E>(out, value)
 }
 
@@ -28,34 +45,37 @@ pub fn write_root<E: Encoding>(out: &mut Vec<u8>, name: &[u8], value: &Owned) ->
 pub fn write_value<E: Encoding>(out: &mut Vec<u8>, value: &Owned) -> Result<()> {
 	match value {
 		Owned::Byte(v) => out.push(*v as u8),
-		Owned::Short(v) => out.extend_from_slice(&E::enc_i16(*v)),
-		Owned::Int(v) => out.extend_from_slice(&E::enc_i32(*v)),
-		Owned::Long(v) => out.extend_from_slice(&E::enc_i64(*v)),
-		Owned::Float(v) => out.extend_from_slice(&E::enc_f32(*v)),
-		Owned::Double(v) => out.extend_from_slice(&E::enc_f64(*v)),
+		Owned::Short(v) => E::write_i16(out, *v),
+		Owned::Int(v) => E::write_i32(out, *v),
+		Owned::Long(v) => E::write_i64(out, *v),
+		Owned::Float(v) => E::write_f32(out, *v),
+		Owned::Double(v) => E::write_f64(out, *v),
 		Owned::ByteArray(b) => {
-			put_len::<E>(out, b.len(), "byte array length")?;
+			E::write_count(out, b.len() as i32)?;
 			out.extend_from_slice(b);
 		}
-		Owned::String(s) => put_string::<E>(out, s)?,
+		Owned::String(s) => {
+			E::write_str_len(out, s.len() as u64)?;
+			out.extend_from_slice(s);
+		}
 		Owned::IntArray(a) => {
-			put_len::<E>(out, a.len(), "int array length")?;
+			E::write_count(out, a.len() as i32)?;
 			out.reserve(a.len() * 4);
 			for v in a {
-				out.extend_from_slice(&E::enc_i32(*v));
+				E::write_i32(out, *v);
 			}
 		}
 		Owned::LongArray(a) => {
-			put_len::<E>(out, a.len(), "long array length")?;
+			E::write_count(out, a.len() as i32)?;
 			out.reserve(a.len() * 8);
 			for v in a {
-				out.extend_from_slice(&E::enc_i64(*v));
+				E::write_i64(out, *v);
 			}
 		}
 		Owned::List { elem, items } => {
 			let elem = if items.is_empty() { Tag::End } else { *elem };
 			out.push(elem as u8);
-			put_len::<E>(out, items.len(), "list length")?;
+			E::write_count(out, items.len() as i32)?;
 			for item in items {
 				if item.tag() != elem {
 					return Err(Error::WrongType {
@@ -70,39 +90,13 @@ pub fn write_value<E: Encoding>(out: &mut Vec<u8>, value: &Owned) -> Result<()> 
 		Owned::Compound(entries) => {
 			for (key, v) in entries {
 				out.push(v.tag() as u8);
-				put_string::<E>(out, key)?;
+				E::write_str_len(out, key.len() as u64)?;
+				out.extend_from_slice(key);
 				write_value::<E>(out, v)?;
 			}
 			out.push(0);
 		}
 	}
-	Ok(())
-}
-
-fn put_string<E: Encoding>(out: &mut Vec<u8>, s: &[u8]) -> Result<()> {
-	if s.len() > u16::MAX as usize {
-		return Err(Error::LimitExceeded {
-			what: "string length",
-			limit: u16::MAX as u32,
-			found: s.len() as u32,
-			offset: out.len(),
-		});
-	}
-	out.extend_from_slice(&E::enc_u16(s.len() as u16));
-	out.extend_from_slice(s);
-	Ok(())
-}
-
-fn put_len<E: Encoding>(out: &mut Vec<u8>, n: usize, what: &'static str) -> Result<()> {
-	if n > i32::MAX as usize {
-		return Err(Error::LimitExceeded {
-			what,
-			limit: i32::MAX as u32,
-			found: n as u32,
-			offset: out.len(),
-		});
-	}
-	out.extend_from_slice(&E::enc_i32(n as i32));
 	Ok(())
 }
 
@@ -123,3 +117,6 @@ fn estimate(v: &Owned) -> usize {
 		}
 	}
 }
+
+/// Kept so `NodeRef` can be named from outside this module in tests.
+pub type TreeRoot<'t> = NodeRef<'t>;

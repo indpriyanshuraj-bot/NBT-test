@@ -35,6 +35,8 @@ pub enum Error {
 	MissingKey { key: &'static str },
 	/// A file-level container was malformed (mcstructure, level.dat).
 	Container { what: &'static str, offset: usize },
+	/// A varint that never terminated within the width of its type.
+	VarIntTooLong { offset: usize },
 	/// A feature that is recognised but not implemented.
 	Unsupported { what: &'static str },
 }
@@ -52,7 +54,8 @@ impl Error {
 			| Error::DuplicateKey { offset }
 			| Error::InvalidUtf8 { offset }
 			| Error::BadRoot { offset, .. }
-			| Error::Container { offset, .. } => Some(*offset),
+			| Error::Container { offset, .. }
+			| Error::VarIntTooLong { offset } => Some(*offset),
 			_ => None,
 		}
 	}
@@ -100,6 +103,9 @@ impl fmt::Display for Error {
 			Error::MissingKey { key } => write!(f, "missing required key {key:?}"),
 			Error::Container { what, offset } => {
 				write!(f, "malformed container ({what}) at byte {offset}")
+			}
+			Error::VarIntTooLong { offset } => {
+				write!(f, "varint at byte {offset} is longer than its type allows")
 			}
 			Error::Unsupported { what } => write!(f, "unsupported: {what}"),
 		}
