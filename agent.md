@@ -193,3 +193,36 @@ Established by parsing the fixtures in this repo (`plains_outpost2.mcstructure`,
 - Don't write docs, changelogs or a release process here.
 - Don't `unwrap()` on input-derived data, and don't let an attacker's length field decide an
   allocation.
+
+---
+
+## 6. Current state
+
+**Core language: Rust.** The fastest API here is a borrowed view over the caller's buffer,
+and Rust's lifetimes turn "view outlived its buffer" into a compile error — which matters
+most at the C ABI, where five language wrappers will hold these handles. Zig was the serious
+alternative and stays open: the C ABI is the only contract, so a Zig core can replace this one
+without touching a single binding.
+
+**Scope boundary.** This crate is NBT and the NBT-based file layouts: `.mcstructure`,
+the `level.dat` header, raw streams, consecutive roots in one buffer. **LevelDB is not here.**
+A world/database crate depends on this one, never the reverse. Subchunk decoding (packed
+palette indices, XZY order) belongs to that separate crate — it is not NBT, and it must not
+share an index-order helper with `.mcstructure`, which runs ZYX.
+
+**Implemented.** `crates/nbt-core`: zero-copy little-endian and big-endian parsing, an owned
+tree, a writer whose output is byte-identical to the input, and a typed `.mcstructure` layer
+(v1 and v2). `crates/nbt-cli`: `info`, `dump`, `verify`, `bench`. 25 integration tests and a
+doctest, including a truncation sweep over every prefix and a zero-allocation assertion on
+the borrowed path.
+
+**Not yet.** Varint network dialect, zlib for v2 structures, arena layout for the owned tree,
+C ABI, WASM, JNI. Measured gap worth closing first: parsing the 84 KB fixture costs 30 µs,
+building the owned tree from it costs 418 µs — the tree is 14× the parse, and it is all
+allocator traffic.
+
+**Building in this environment.** The image ships no Rust toolchain and no C compiler.
+`rustc`/`cargo` come from the `esp-rs/rust-build` release tarball (1.100.0-nightly), and
+linking runs through a small `cc` shim that drives `ld` directly with crt objects unpacked
+from `libc6-dev`, so cargo needs `CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER` pointed at
+that shim. After that it is plain `cargo test`.
