@@ -1,0 +1,14 @@
+[package]
+name = "nbt-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Command line tools for inspecting and verifying NBT files"
+
+[[bin]]
+name = "nbt"
+path = "src/main.rs"
+
+[dependencies]
+nbt-core = { path = "../nbt-core" }

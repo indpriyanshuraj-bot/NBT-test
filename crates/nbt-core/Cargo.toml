@@ -1,0 +1,11 @@
+[package]
+name = "nbt-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Zero-copy NBT for Minecraft: Bedrock Edition, with Java Edition as a second encoding"
+
+[dependencies]
+
+[dev-dependencies]
