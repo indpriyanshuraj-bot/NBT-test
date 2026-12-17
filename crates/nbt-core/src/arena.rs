@@ -28,8 +28,8 @@ use crate::tag::Tag;
 /// | string/byte array | offset into `blobs` | length |
 /// | int array | offset into `ints` | length |
 /// | long array | offset into `longs` | length |
-/// | list | element tag | — |
-/// | compound | — | offset into `keys` |
+/// | list | element tag | element count |
+/// | compound | — | entry count |
 #[derive(Clone, Copy, Debug)]
 pub struct Node {
 	tag: Tag,
@@ -51,9 +51,6 @@ pub struct Tree {
 	blobs: Vec<u8>,
 	ints: Vec<i32>,
 	longs: Vec<i64>,
-	/// Element type of each list node, parallel to `nodes`. Empty for
-	/// everything that is not a list.
-	list_elem: Vec<Tag>,
 }
 
 impl Tree {
@@ -81,7 +78,6 @@ impl Tree {
 			blobs: std::mem::take(&mut self.blobs),
 			ints: std::mem::take(&mut self.ints),
 			longs: std::mem::take(&mut self.longs),
-			list_elem: std::mem::take(&mut self.list_elem),
 			last_list_count: 0,
 		};
 		b.clear();
@@ -96,7 +92,6 @@ impl Tree {
 			blobs: std::mem::take(&mut self.blobs),
 			ints: std::mem::take(&mut self.ints),
 			longs: std::mem::take(&mut self.longs),
-			list_elem: std::mem::take(&mut self.list_elem),
 			last_list_count: 0,
 		};
 		b.clear();
@@ -111,7 +106,6 @@ impl Tree {
 		self.blobs.clear();
 		self.ints.clear();
 		self.longs.clear();
-		self.list_elem.clear();
 	}
 
 	pub fn node_count(&self) -> usize {
@@ -254,14 +248,14 @@ impl<'t> NodeRef<'t> {
 		if n.tag != Tag::List {
 			return None;
 		}
-		self.tree.list_elem.get(self.index).copied()
+		Some(Tag::from_u8_lossy(n.a as u8))
 	}
 
 	pub fn len(&self) -> usize {
 		let n = self.tree.node(self.index);
 		match n.tag {
-			Tag::Compound | Tag::List => self.children().count(),
-			Tag::IntArray | Tag::LongArray | Tag::String | Tag::ByteArray => n.b as usize,
+			Tag::Compound | Tag::List | Tag::IntArray | Tag::LongArray | Tag::String
+			| Tag::ByteArray => n.b as usize,
 			_ => 1,
 		}
 	}
@@ -387,8 +381,44 @@ impl Tree {
 	}
 
 	pub fn parse_with<E: Encoding>(buf: &[u8], limits: Limits) -> Result<Parsed> {
-		let mut r = Reader::<E>::with_limits(buf, limits);
 		let mut b = Builder::default();
+		b.reserve_for(buf.len());
+		let (name, consumed) = parse_into_builder::<E>(&mut b, buf, limits)?;
+		Ok(Parsed { tree: b.finish(), name, consumed })
+	}
+
+	/// Parses into this tree, reusing its buffers. Returns bytes consumed.
+	pub fn rebuild_from_bytes<E: Encoding>(&mut self, buf: &[u8]) -> Result<usize> {
+		self.rebuild_from_bytes_with::<E>(buf, Limits::CHECKED)
+	}
+
+	pub fn rebuild_from_bytes_with<E: Encoding>(
+		&mut self,
+		buf: &[u8],
+		limits: Limits,
+	) -> Result<usize> {
+		let mut b = Builder {
+			nodes: std::mem::take(&mut self.nodes),
+			keys: std::mem::take(&mut self.keys),
+			blobs: std::mem::take(&mut self.blobs),
+			ints: std::mem::take(&mut self.ints),
+			longs: std::mem::take(&mut self.longs),
+			last_list_count: 0,
+		};
+		b.clear();
+		let (_, consumed) = parse_into_builder::<E>(&mut b, buf, limits)?;
+		*self = b.finish();
+		Ok(consumed)
+	}
+}
+
+fn parse_into_builder<E: Encoding>(
+	b: &mut Builder,
+	buf: &[u8],
+	limits: Limits,
+) -> Result<(Vec<u8>, usize)> {
+	{
+		let mut r = Reader::<E>::with_limits(buf, limits);
 		let mut stack: Vec<Frame> = Vec::new();
 
 		let offset = r.position();
@@ -422,6 +452,7 @@ impl Tree {
 					let tag = Tag::from_u8(id, offset)?;
 					let key = r.string()?;
 					let child = b.node(&mut r, tag, Some(key))?;
+					b.nodes[index as usize].b += 1;
 					if matches!(tag, Tag::Compound | Tag::List)
 						&& stack.len() as u32 > limits.max_depth
 					{
@@ -447,7 +478,45 @@ impl Tree {
 						continue;
 					}
 					*left -= 1;
-					let elem = b.list_elem[index as usize];
+					let elem = Tag::from_u8_lossy(b.nodes[index as usize].a as u8);
+					// Scalar elements are the overwhelming majority in real
+					// data (every block index, every coordinate). Push their
+					// nodes directly instead of going through the general
+					// dispatch and its depth check.
+					match elem {
+						Tag::Byte => {
+							let v = Source::byte(&mut r)?;
+							b.scalar(Tag::Byte, v as i8 as u8 as u32, 0, None);
+							continue;
+						}
+						Tag::Short => {
+							let v = E::read_i16(&mut r)?;
+							b.scalar(Tag::Short, v as u16 as u32, 0, None);
+							continue;
+						}
+						Tag::Int => {
+							let v = E::read_i32(&mut r)?;
+							b.scalar(Tag::Int, v as u32, 0, None);
+							continue;
+						}
+						Tag::Long => {
+							let v = E::read_i64(&mut r)? as u64;
+							b.scalar(Tag::Long, v as u32, (v >> 32) as u32, None);
+							continue;
+						}
+						Tag::Float => {
+							let v = E::read_f32(&mut r)?;
+							b.scalar(Tag::Float, v.to_bits(), 0, None);
+							continue;
+						}
+						Tag::Double => {
+							let v = E::read_f64(&mut r)?;
+							let bits = v.to_bits();
+							b.scalar(Tag::Double, bits as u32, (bits >> 32) as u32, None);
+							continue;
+						}
+						_ => {}
+					}
 					let child = b.node(&mut r, elem, None)?;
 					if matches!(elem, Tag::Compound | Tag::List)
 						&& stack.len() as u32 > limits.max_depth
@@ -473,7 +542,7 @@ impl Tree {
 		if limits.exact_root && consumed != buf.len() {
 			return Err(Error::TrailingBytes { consumed, total: buf.len() });
 		}
-		Ok(Parsed { tree: b.finish(), name, consumed })
+		Ok((name, consumed))
 	}
 }
 
@@ -484,20 +553,28 @@ struct Builder {
 	blobs: Vec<u8>,
 	ints: Vec<i32>,
 	longs: Vec<i64>,
-	/// Element type per node index, for lists only. Saves re-reading the node.
-	list_elem: Vec<Tag>,
 	/// Count read from the last list header, picked up by the caller.
 	last_list_count: u32,
 }
 
 impl Builder {
+	/// Nodes are never smaller than a tag byte plus a name, so input length
+	/// divided by eight is a decent guess. Capped so a huge file cannot ask for
+	/// a huge up-front allocation on a lie.
+	fn reserve_for(&mut self, input_len: usize) {
+		let guess = (input_len / 6).min(1 << 22);
+		self.nodes.reserve(guess);
+		self.keys.reserve(guess / 4);
+		self.blobs.reserve(guess / 4);
+		self.ints.reserve(guess / 4);
+	}
+
 	fn clear(&mut self) {
 		self.nodes.clear();
 		self.keys.clear();
 		self.blobs.clear();
 		self.ints.clear();
 		self.longs.clear();
-		self.list_elem.clear();
 	}
 
 	fn finish(self) -> Tree {
@@ -507,7 +584,6 @@ impl Builder {
 			blobs: self.blobs,
 			ints: self.ints,
 			longs: self.longs,
-			list_elem: self.list_elem,
 		}
 	}
 
@@ -522,7 +598,6 @@ impl Builder {
 			None => (0, 0),
 		};
 		self.nodes.push(Node { tag, subtree: 1, a, b, key_off, key_len });
-		self.list_elem.push(Tag::End);
 		index
 	}
 
@@ -540,7 +615,6 @@ impl Builder {
 		tag: Tag,
 		key: Option<&[u8]>,
 	) -> Result<u32> {
-		let mut elem_of_list = Tag::End;
 		let index = match tag {
 			Tag::End => return Err(Error::InvalidTag { id: 0, offset: r.position() }),
 			Tag::Byte => {
@@ -607,14 +681,10 @@ impl Builder {
 					return Err(Error::EmptyListType { len: count as i32, offset: r.position() });
 				}
 				self.last_list_count = count;
-				elem_of_list = elem;
-				self.branch(Tag::List, elem as u32, 0, key)
+				self.branch(Tag::List, elem as u32, count, key)
 			}
 			Tag::Compound => self.branch(Tag::Compound, 0, 0, key),
 		};
-		if tag == Tag::List {
-			self.list_elem[index as usize] = elem_of_list;
-		}
 		Ok(index)
 	}
 
@@ -629,7 +699,6 @@ impl Builder {
 			None => (0, 0),
 		};
 		self.nodes.push(Node { tag, subtree: 0, a, b, key_off, key_len });
-		self.list_elem.push(Tag::End);
 		index
 	}
 
@@ -666,8 +735,7 @@ impl Builder {
 			}
 			Value::List(l) => {
 				let elem = l.elem_type();
-				let index = self.branch(Tag::List, elem as u32, 0, key);
-				self.list_elem[index as usize] = elem;
+				let index = self.branch(Tag::List, elem as u32, l.len() as u32, key);
 				for item in l.iter() {
 					self.value(&item, None);
 				}
@@ -676,9 +744,14 @@ impl Builder {
 			}
 			Value::Compound(c) => {
 				let index = self.branch(Tag::Compound, 0, 0, key);
+				// Count as we go: `c.len()` on a borrowed compound is a full
+				// walk, and this loop already visits every entry.
+				let mut entries = 0u32;
 				for (k, item) in c.iter() {
 					self.value(&item, Some(k));
+					entries += 1;
 				}
+				self.nodes[index as usize].b = entries;
 				self.close(index);
 				index
 			}
@@ -713,8 +786,7 @@ impl Builder {
 			}
 			Owned::List { elem, items } => {
 				let elem = if items.is_empty() { Tag::End } else { *elem };
-				let index = self.branch(Tag::List, elem as u32, 0, key);
-				self.list_elem[index as usize] = elem;
+				let index = self.branch(Tag::List, elem as u32, items.len() as u32, key);
 				for item in items {
 					self.owned(item, None);
 				}
@@ -722,7 +794,7 @@ impl Builder {
 				index
 			}
 			Owned::Compound(entries) => {
-				let index = self.branch(Tag::Compound, 0, 0, key);
+				let index = self.branch(Tag::Compound, 0, entries.len() as u32, key);
 				for (k, item) in entries {
 					self.owned(item, Some(k));
 				}
@@ -771,8 +843,7 @@ impl NodeRef<'_> {
 			Tag::List => {
 				let elem = self.elem_type().unwrap_or(Tag::End);
 				out.push(elem as u8);
-				let count = self.children().count();
-				E::write_count(out, count as i32)?;
+				E::write_count(out, self.len() as i32)?;
 				for (_, child) in self.children() {
 					if child.tag() != elem {
 						return Err(Error::WrongType {

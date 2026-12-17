@@ -318,8 +318,26 @@ impl<'a, E: Encoding> Reader<'a, E> {
 		}
 		let start = self.pos;
 		self.enter()?;
-		for _ in 0..count {
-			self.skip_value(elem)?;
+		match width_of::<E>(elem) {
+			// A list of scalars is one block: skip it with a single bounds
+			// check instead of one per element. This is the difference between
+			// 4,864 int reads and one 19 KB jump.
+			Some(width) => {
+				let bytes = (count as u64)
+					.checked_mul(width as u64)
+					.and_then(|n| usize::try_from(n).ok())
+					.ok_or(Error::LengthOverflow {
+						what: "list payload",
+						value: count as i32,
+						offset: start,
+					})?;
+				self.take(bytes)?;
+			}
+			None => {
+				for _ in 0..count {
+					self.skip_value(elem)?;
+				}
+			}
 		}
 		self.leave();
 		Ok((elem, count, &self.buf[start..self.pos]))
@@ -822,6 +840,19 @@ impl<'a, E: Encoding> Iterator for LongIter<'a, E> {
 }
 
 impl<'a, E: Encoding> ExactSizeIterator for LongIter<'a, E> {}
+
+/// Payload width of a list element, when it is the same for every element.
+///
+/// Ints and longs are fixed width on disk but varint on the wire, so this has to
+/// know the encoding as well as the tag.
+#[inline]
+fn width_of<E: Encoding>(tag: Tag) -> Option<usize> {
+	match tag {
+		Tag::Int => (E::INT_WIDTH != 0).then_some(E::INT_WIDTH),
+		Tag::Long => (E::LONG_WIDTH != 0).then_some(E::LONG_WIDTH),
+		_ => tag.fixed_width(),
+	}
+}
 
 /// Parse a root tag with checked limits, requiring that the root consumes the
 /// whole input.

@@ -58,6 +58,45 @@ impl Tag {
 		}
 	}
 
+	/// Payload width of a scalar tag, `None` for variable-length tags.
+	///
+	/// Lets a list of scalars be skipped or copied as one block instead of
+	/// element by element.
+	#[inline]
+	pub fn fixed_width(self) -> Option<usize> {
+		match self {
+			Tag::Byte => Some(1),
+			Tag::Short => Some(2),
+			Tag::Float => Some(4),
+			Tag::Double => Some(8),
+			// Int and Long depend on the encoding: fixed width on disk, varint
+			// on the wire. See `borrowed::width_of`.
+			_ => None,
+		}
+	}
+
+	/// Inverse of `as u8` for values this library wrote. Unknown ids collapse to
+	/// `End` rather than panicking; nothing else produces them.
+	#[inline]
+	pub fn from_u8_lossy(id: u8) -> Tag {
+		match id {
+			0 => Tag::End,
+			1 => Tag::Byte,
+			2 => Tag::Short,
+			3 => Tag::Int,
+			4 => Tag::Long,
+			5 => Tag::Float,
+			6 => Tag::Double,
+			7 => Tag::ByteArray,
+			8 => Tag::String,
+			9 => Tag::List,
+			10 => Tag::Compound,
+			11 => Tag::IntArray,
+			12 => Tag::LongArray,
+			_ => Tag::End,
+		}
+	}
+
 	/// True for tags whose payload length is implied by the tag itself.
 	pub fn is_scalar(self) -> bool {
 		matches!(

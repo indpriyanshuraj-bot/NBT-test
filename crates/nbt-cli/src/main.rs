@@ -277,13 +277,13 @@ fn bench(bytes: &[u8], path: &str, iters: usize) -> ExitCode {
 
 	// 6. Arena tree into a warm buffer: the steady state for a server that
 	//    parses file after file.
-	let mut warm = Tree::from_value(&named.value);
+	let mut warm = Tree::parse::<Le>(bytes).unwrap().tree;
 	let start = Instant::now();
 	for _ in 0..iters {
-		warm.rebuild_from_value(&named.value);
+		warm.rebuild_from_bytes::<Le>(bytes).unwrap();
 		std::hint::black_box(warm.node_count());
 	}
-	report("rebuild arena (warm)", start.elapsed(), iters, mib);
+	report("parse to arena (warm)", start.elapsed(), iters, mib);
 
 	// 7. Plain owned tree: the cost of the naive representation.
 	let start = Instant::now();
