@@ -220,21 +220,28 @@ Measured on the 84 KB `illager_supplypost` fixture, release build, 13,268 nodes:
 
 | operation | time | note |
 |---|---|---|
-| read one key | 23 ns | no allocation |
-| skip root | 31 us | 2.6 GiB/s, proves extent without building |
-| parse to arena | 92 us | single pass, 845 MiB/s |
-| write back | 79 us | 1.0 GiB/s, byte-identical |
-| arena, recursive build | 325 us | O(n x depth): extents rediscovered per level |
-| plain owned tree | 487 us | one allocation per node |
+| read one key | 20 ns | no allocation |
+| skip root | 17.8 us | 4.6 GiB/s, proves extent without building |
+| parse to arena | 71.4 us | single pass, 1.15 GiB/s |
+| parse to arena, warm | 71.3 us | buffers reused |
+| write back | 76.4 us | 1.07 GiB/s, byte-identical |
+| arena, recursive build | 271 us | O(n x depth): extents rediscovered per level |
+| plain owned tree | 446 us | one allocation per node |
 
-The two lessons worth keeping: a recursive walk of a borrowed view is O(n x depth) because
-each compound's extent is found by scanning its subtree, and the fix is to build in one pass
-with an explicit stack rather than to micro-optimise the scan. Also, 16 bytes per node is the
-floor for a general tree; the fixture's 9,728 block indices cost 4 bytes each in the file and
-16 each in the arena, which is why `heap_bytes` is ~3.5x the input.
+Three lessons worth keeping. A recursive walk of a borrowed view is O(n x depth), because each
+compound's extent is found by scanning its subtree; the fix is a single pass with an explicit
+stack, not a faster scan. A list of scalars must be skipped as one block, not element by
+element: that alone took `skip root` from 31 us to 18 us. And node layout dominates: carrying
+the key, the entry count and the element count inside the node removes three separate walks
+that used to be spread across the reader, the writer and `len()`.
 
-**Not yet.** zlib for v2 structures, a warm single-pass rebuild (`Tree::parse` allocates its
-buffers), compact typed leaves for int lists, C ABI, WASM, JNI. LevelDB stays out.
+What is left is structural, not micro: 16 bytes per node is the floor for a general tree, and
+the fixture's 9,728 block indices cost 4 bytes each in the file but a whole node each in the
+arena. A compact typed leaf for int and long lists would take the node count from 13,268 to
+roughly 3,540 and the heap from 294 KB to about 90 KB.
+
+**Not yet.** zlib for v2 structures, compact typed leaves for int and long lists, C ABI, WASM,
+JNI. LevelDB stays out.
 
 **Building in this environment.** The image ships no Rust toolchain and no C compiler.
 `rustc`/`cargo` come from the `esp-rs/rust-build` release tarball (1.100.0-nightly), and
